@@ -204,6 +204,10 @@ class VideoService(BaseService):
             
             # 2. 更新昵称（config 中为空时更新）
             if nickname:
+                nick_path = os.path.join(self.user_manager.get_data_dir(), self.sec_uid, 'nickname.txt')
+                os.makedirs(os.path.dirname(nick_path), exist_ok=True)
+                with open(nick_path, 'w', encoding='utf-8') as f:
+                    f.write(nickname)
                 await asyncio.sleep(1)
                 self.user_manager.update_nickname(self.sec_uid, nickname)
                 

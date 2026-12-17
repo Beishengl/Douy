@@ -32,7 +32,11 @@ jobs:
           pyinstaller --noconfirm --clean --onefile --windowed `
             --name "DouyinComment" `
             --add-data "config.yaml;." `
+            --add-data "docs;docs" `
+
             --hidden-import "core.websign" `
+            --hidden-import "scripts.build_comment" `
+
             --hidden-import "utils.field_config" `
             --hidden-import "yaml" `
             gui.py

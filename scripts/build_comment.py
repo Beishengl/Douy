@@ -49,7 +49,7 @@ class SiteBuilder:
             return self._config_cache
         
         if self._config_path is None:
-            self._config_path = os.path.join(
+            self._config_path = 'config.yaml' if os.path.exists('config.yaml') else os.path.join(
                 os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 
                 'config.yaml'
             )
@@ -80,6 +80,9 @@ class SiteBuilder:
         os.makedirs(self.data_output_dir, exist_ok=True)
         
         existing_users = self._load_existing_users_index()
+        if not os.path.exists(self.data_dir):
+            print("数据目录不存在，跳过站点构建")
+            return
         all_users_data = []
         
         if self.use_sqlite:
@@ -569,8 +572,15 @@ class SiteBuilder:
         """从config.yaml读取用户nickname（使用缓存）。"""
         config = self._load_config()
         for user in config.get('users', []):
-            if user.get('sec_uid') == sec_uid:
+            if user.get('sec_uid') == sec_uid and user.get('nickname'):
                 return user.get('nickname') or ''
+        nick_file = os.path.join(self.data_dir, sec_uid, 'nickname.txt')
+        if os.path.exists(nick_file):
+            try:
+                with open(nick_file, 'r', encoding='utf-8') as f:
+                    return f.read().strip()
+            except Exception:
+                pass
         return ''
     
     # ==================== 解析工具 ====================

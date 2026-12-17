@@ -6,6 +6,7 @@
 """
 
 import asyncio
+import http.server
 import os
 import queue
 import shutil
@@ -13,6 +14,7 @@ import sys
 import threading
 import tkinter as tk
 from tkinter import messagebox, scrolledtext, ttk
+import webbrowser
 
 # PyInstaller --windowed 模式下 stdout/stderr 可能为 None，且工作目录需切到程序所在目录
 if getattr(sys, "frozen", False):
@@ -54,6 +56,20 @@ def _ensure_default_config():
         f.write(default_yaml)
 
 
+def _ensure_docs_assets():
+    """确保工作目录下 docs/ 存在展示页静态资源（index.html / css / js / emoji.json）。"""
+    docs_dir = os.path.join(APP_DIR, "docs")
+    os.makedirs(docs_dir, exist_ok=True)
+    bundled_docs = os.path.join(BUNDLE_DIR, "docs")
+    if not os.path.exists(bundled_docs):
+        return
+    for name in ("index.html", "comment.css", "comment.js", "emoji.json"):
+        src = os.path.join(bundled_docs, name)
+        dst = os.path.join(docs_dir, name)
+        if os.path.exists(src) and not os.path.exists(dst):
+            shutil.copy2(src, dst)
+
+
 class _QueueStream:
     """将 stdout/stderr 输出转发到线程安全队列，供 Tkinter 主线程读取。"""
 
@@ -72,16 +88,30 @@ class _QueueStream:
         return False
 
 
+class _DocsHandler(http.server.SimpleHTTPRequestHandler):
+    """本地展示页静态服务器：/upload/ 映射到工作目录 upload/，其余映射到 docs/。"""
+
+    def translate_path(self, path: str) -> str:
+        clean = path.split("?", 1)[0].split("#", 1)[0]
+        self.directory = APP_DIR if clean.startswith("/upload/") else os.path.join(APP_DIR, "docs")
+        return super().translate_path(path)
+
+    def log_message(self, format, *args):
+        pass
+
+
 _LOG_QUEUE: queue.Queue = queue.Queue()
 _QUEUE_STREAM = _QueueStream(_LOG_QUEUE)
 sys.stdout = _QUEUE_STREAM
 sys.stderr = _QUEUE_STREAM
 
 _ensure_default_config()
+_ensure_docs_assets()
 
 from core.api import CookieExpiredError, DouyinAPI
 from core.database import SQLiteDatabase
 from main import cleanup, run_all, run_single_video, TaskRunner
+from scripts.build_comment import SiteBuilder
 from utils.field_config import UserManager
 
 
@@ -104,11 +134,13 @@ class DouyinGuiApp:
     def __init__(self, root: tk.Tk):
         self.root = root
         self.root.title("抖音作品与评论采集器")
-        self.root.geometry("820x640")
-        self.root.minsize(720, 560)
+        self.root.geometry("840x660")
+        self.root.minsize(740, 560)
 
         self._running = False
         self._worker_thread = None
+        self._web_server = None
+        self._web_port = None
 
         self._build_ui()
         self._refresh_cookie_status()
@@ -121,14 +153,15 @@ class DouyinGuiApp:
         main_frame = ttk.Frame(self.root, padding=12)
         main_frame.pack(fill=tk.BOTH, expand=True)
 
-        # 1. Cookie 状态栏
-        cookie_frame = ttk.LabelFrame(main_frame, text="1. 登录状态 (Cookie)", padding=8)
+        # 1. Cookie 状态栏与快捷功能
+        cookie_frame = ttk.LabelFrame(main_frame, text="1. 登录状态与快捷操作", padding=8)
         cookie_frame.pack(fill=tk.X, pady=(0, 8))
 
         self.cookie_status_var = tk.StringVar(value="检测中...")
         ttk.Label(cookie_frame, textvariable=self.cookie_status_var).pack(side=tk.LEFT, padx=(4, 12))
 
         ttk.Button(cookie_frame, text="打开数据目录", command=self._open_data_dir).pack(side=tk.RIGHT, padx=4)
+        ttk.Button(cookie_frame, text="打开展示网页", command=self._build_and_open_site_async).pack(side=tk.RIGHT, padx=4)
         ttk.Button(cookie_frame, text="验证 Cookie", command=self._verify_cookie_async).pack(side=tk.RIGHT, padx=4)
         ttk.Button(cookie_frame, text="设置 / 更新 Cookie", command=self._open_cookie_dialog).pack(side=tk.RIGHT, padx=4)
 
@@ -221,6 +254,9 @@ class DouyinGuiApp:
         self.start_btn = ttk.Button(action_frame, text="▶ 开始采集", command=self._on_start)
         self.start_btn.pack(side=tk.LEFT, padx=(0, 8))
 
+        self.auto_site_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(action_frame, text="采集完成后自动生成展示网页", variable=self.auto_site_var).pack(side=tk.LEFT, padx=(0, 12))
+
         ttk.Button(action_frame, text="清空日志", command=self._clear_log).pack(side=tk.LEFT)
 
         self.run_state_var = tk.StringVar(value="就绪")
@@ -268,6 +304,8 @@ class DouyinGuiApp:
                 self._append_log(payload)
             elif kind == "cookie_status":
                 self.cookie_status_var.set(payload)
+            elif kind == "open_url":
+                webbrowser.open(payload)
             elif kind == "done":
                 ok, msg = payload
                 self._set_running(False, "完成" if ok else "出错")
@@ -285,9 +323,9 @@ class DouyinGuiApp:
     def _refresh_cookie_status(self):
         cookie_path = os.path.join(APP_DIR, "cookie.txt")
         if os.path.exists(cookie_path) and os.path.getsize(cookie_path) > 0:
-            self.cookie_status_var.set("已配置 cookie.txt（点击「验证 Cookie」可检测登录态）")
+            self.cookie_status_var.set("已配置 cookie.txt（可点击「验证 Cookie」）")
         else:
-            self.cookie_status_var.set("未配置 cookie.txt（请先点击「设置 / 更新 Cookie」）")
+            self.cookie_status_var.set("未配置 cookie.txt（请先设置）")
 
     def _refresh_user_choices(self):
         UserManager().reload_config()
@@ -309,6 +347,62 @@ class DouyinGuiApp:
         cfg = os.path.join(APP_DIR, "config.yaml")
         if os.path.exists(cfg):
             os.startfile(cfg)
+
+    def _build_site_data(self) -> bool:
+        """根据本地已采集数据生成 docs/data/comment/ 展示页数据。"""
+        _ensure_docs_assets()
+        um = UserManager()
+        um.reload_config()
+        data_dir = um.get_data_dir()
+        docs_dir = os.path.join(APP_DIR, "docs")
+        if not os.path.exists(data_dir):
+            print("[展示网页] 暂无采集数据目录，请先采集视频或评论数据。")
+            return False
+
+        use_sqlite = bool(um._config.get("sqlite", True))
+        print("\n[展示网页] 正在生成网页展示数据...")
+        builder = SiteBuilder(
+            data_dir=data_dir,
+            output_dir=docs_dir,
+            upload_dir="upload",
+            use_sqlite=use_sqlite,
+        )
+        builder.build()
+        index_json = os.path.join(docs_dir, "data", "comment", "index.json")
+        if os.path.exists(index_json):
+            print(f"[展示网页] 生成完成 → {docs_dir}")
+            return True
+        print("[展示网页] 未找到可用的已采集作品/评论数据，无法生成展示页。")
+        return False
+
+    def _ensure_web_server(self) -> str:
+        """启动内置本地静态网页服务器并返回访问 URL。"""
+        if self._web_server is None:
+            self._web_server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _DocsHandler)
+            self._web_port = self._web_server.server_address[1]
+            threading.Thread(target=self._web_server.serve_forever, daemon=True).start()
+        return f"http://127.0.0.1:{self._web_port}/"
+
+    def _build_and_open_site_async(self):
+        if self._running:
+            messagebox.showinfo("提示", "正在采集中，请等待采集完成后再打开展示网页。")
+            return
+
+        def worker():
+            try:
+                ok = self._build_site_data()
+                if ok:
+                    url = self._ensure_web_server()
+                    print(f"[展示网页] 已启动本地服务：{url}")
+                    _LOG_QUEUE.put(("open_url", url))
+                else:
+                    _LOG_QUEUE.put(("done", (False, "暂无已采集的视频数据，请先执行一次采集后再打开展示网页。")))
+            except Exception as e:
+                import traceback
+                _LOG_QUEUE.put(("log", traceback.format_exc()))
+                _LOG_QUEUE.put(("done", (False, f"生成展示网页失败：{e}")))
+
+        threading.Thread(target=worker, daemon=True).start()
 
     def _open_cookie_dialog(self):
         dlg = tk.Toplevel(self.root)
@@ -441,14 +535,25 @@ class DouyinGuiApp:
 
             coro_factory = _run_users
 
+        auto_site = self.auto_site_var.get()
         self._set_running(True, "采集中...")
-        self._worker_thread = threading.Thread(target=self._run_worker, args=(coro_factory,), daemon=True)
+        self._worker_thread = threading.Thread(
+            target=self._run_worker,
+            args=(coro_factory, auto_site),
+            daemon=True,
+        )
         self._worker_thread.start()
 
-    def _run_worker(self, coro_factory):
+    def _run_worker(self, coro_factory, auto_site: bool):
         try:
             asyncio.run(coro_factory())
-            _LOG_QUEUE.put(("done", (True, "采集完成！可点击右上角「打开数据目录」查看 CSV 结果。")))
+            site_built = False
+            if auto_site:
+                site_built = self._build_site_data()
+            if site_built:
+                _LOG_QUEUE.put(("done", (True, "采集并生成展示网页完成！\n可点击「打开展示网页」在浏览器查看，或点击「打开数据目录」查看 CSV。")))
+            else:
+                _LOG_QUEUE.put(("done", (True, "采集完成！可点击「打开数据目录」查看 CSV 结果。")))
         except CookieExpiredError as e:
             _LOG_QUEUE.put(("cookie_status", f"✗ Cookie 失效：{e}"))
             _LOG_QUEUE.put(("done", (False, f"Cookie 验证失败：\n{e}\n\n请重新设置 Cookie。")))
