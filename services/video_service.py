@@ -124,6 +124,14 @@ class VideoService(BaseService):
         
         start_time = datetime.now()
         raw_videos = await self.fetch(page_size, delay, limit)
+        return await self._save_raw_videos(raw_videos, start_time)
+
+    async def run_single(self, detail: Dict) -> Dict:
+        """保存单条已拉取的视频详情。"""
+        logger.info(f"[采集] 开始 用户={self.sec_uid} 类型=单条作品 aweme_id={detail.get('aweme_id')}")
+        return await self._save_raw_videos([detail], datetime.now())
+
+    async def _save_raw_videos(self, raw_videos: List[Dict], start_time: datetime) -> Dict:
         
         # 头像或昵称缺失时，后台更新
         avatar_task = None

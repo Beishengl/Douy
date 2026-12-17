@@ -22,7 +22,7 @@ import atexit
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from core.logger import logger
-from core.api import CookieExpiredError
+from core.api import CookieExpiredError, DouyinAPI
 from utils.field_config import UserManager
 from utils.printer import Config, task_info, user_header, result, total
 from services.video_service import VideoService
@@ -165,6 +165,78 @@ async def run_all(users: list, limit: int = 0, download_only: bool = False, skip
     print(f"{'='*60}\n")
 
 
+async def run_single_video(url_or_id: str, data_type: str = 'all', download_only: bool = False, skip_existing: bool = False):
+    """采集单条视频及其评论/回复。"""
+    from core.database import SQLiteDatabase
+    user_manager = UserManager()
+    cookie = user_manager.get_cookie()
+    crawler_config = user_manager.get_crawler_config()
+    delay = crawler_config.get('request_delay', 1.0)
+
+    api = DouyinAPI(cookie)
+    await api.verify_cookie()
+    aweme_id = await api.resolve_aweme_id(url_or_id)
+    detail = await api.fetch_video_detail(aweme_id)
+
+    author = detail.get('author') or {}
+    sec_uid = author.get('sec_uid') or 'single_video'
+    nickname = author.get('nickname') or sec_uid
+    user = {'sec_uid': sec_uid, 'nickname': nickname}
+    video_ts = detail.get('create_time')
+
+    print(f"\n{'='*60}")
+    print(f"单条视频: {aweme_id}")
+    print(f"作者: {nickname} ({sec_uid})")
+    desc = (detail.get('desc') or '').replace('\n', ' ')[:60]
+    if desc:
+        print(f"描述: {desc}")
+    print(f"{'='*60}\n")
+
+    if download_only:
+        types_order = ['video', 'comment', 'reply'] if data_type == 'all' else [data_type]
+        for dt in types_order:
+            print(f"\n{'='*60}")
+            print(f"开始处理: {Config.TYPE_NAMES[dt]}")
+            print(f"{'='*60}\n")
+            service = Config.SERVICES[dt](sec_uid, cookie)
+            if dt == 'video':
+                stats = await service.run_download_only()
+            else:
+                stats = await service.run_download_only(aweme_id=aweme_id, video_timestamp=video_ts)
+            result(user, stats, dt, is_download=True)
+            SQLiteDatabase.reset_all_pools()
+        return
+
+    video_service = VideoService(sec_uid, cookie)
+    if data_type in ('video', 'all'):
+        print(f"\n{'='*60}\n开始处理: 作品\n{'='*60}\n")
+        stats = await video_service.run_single(detail)
+        result(user, stats, 'video')
+        SQLiteDatabase.reset_all_pools()
+    elif aweme_id not in video_service.storage.get_video_ids():
+        # 评论/回复依赖 videos.csv 中的作品时间戳和 ID，若不存在则先静默写入视频记录
+        await video_service.run_single(detail)
+        SQLiteDatabase.reset_all_pools()
+
+    if data_type in ('comment', 'all'):
+        print(f"\n{'='*60}\n开始处理: 评论\n{'='*60}\n")
+        comment_service = CommentService(sec_uid, cookie)
+        stats = await comment_service.run(aweme_ids=[aweme_id], delay=delay, skip_existing=skip_existing)
+        result(user, stats, 'comment')
+        SQLiteDatabase.reset_all_pools()
+
+    if data_type in ('reply', 'all'):
+        print(f"\n{'='*60}\n开始处理: 回复\n{'='*60}\n")
+        reply_service = ReplyService(sec_uid, cookie)
+        stats = await reply_service.run(aweme_ids=[aweme_id], delay=delay, skip_existing=skip_existing)
+        result(user, stats, 'reply')
+        SQLiteDatabase.reset_all_pools()
+
+    print(f"\n{'='*60}")
+    print("单条视频操作完成!")
+    print(f"{'='*60}\n")
+
+
 # ==================== 交互式菜单 ====================
 
 def _input_choice(prompt: str, choices: list, default: str = None) -> str:
@@ -280,26 +352,38 @@ def interactive_menu():
     # print("  抖音用户作品和评论下载系统")
     # print(f"{'='*41}")
 
-    all_users = UserManager().get_active_users()
-    if not all_users:
-        print("\n⚠️  config.yaml 中没有配置活跃用户")
-        print("   请先配置用户后再运行")
-        return
-
     # 1. 选择操作类型
     _print_menu("选择操作类型", [
         ('video', '采集作品'),
         ('comment', '采集评论'),
         ('reply', '采集回复'),
         ('all', '全量采集（作品→评论→回复）'),
+        ('single', '单条视频采集（输入视频链接）'),
     ])
-    data_type = _input_choice("请输入选项: ", ['video', 'comment', 'reply', 'all'], default='all')
+    data_type = _input_choice("请输入选项: ", ['video', 'comment', 'reply', 'all', 'single'], default='all')
 
-    # 2. 选择用户
-    users = _select_users_interactive(all_users)
-    if not users:
-        print("未选择用户，退出")
-        return
+    video_url = None
+    users = []
+    if data_type == 'single':
+        try:
+            video_url = input("\n请输入单条视频链接或视频 ID（支持短链/分享文案）: ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            sys.exit(0)
+        if not video_url:
+            print("未输入视频链接，退出")
+            return
+    else:
+        all_users = UserManager().get_active_users()
+        if not all_users:
+            print("\n⚠️  config.yaml 中没有配置活跃用户")
+            print("   请先配置用户后再运行")
+            return
+        # 2. 选择用户
+        users = _select_users_interactive(all_users)
+        if not users:
+            print("未选择用户，退出")
+            return
 
     # 3. 选择模式
     _print_menu("选择执行模式", [
@@ -312,7 +396,7 @@ def interactive_menu():
     # 4. 高级选项
     limit = 0
     skip_existing = False
-    if not download_only and data_type != 'video':
+    if not download_only and data_type not in ('video', 'single'):
         limit = _input_int("\n限制采集数量（0=不限制）: ", default=0)
     
     if not download_only:
@@ -321,8 +405,12 @@ def interactive_menu():
     # 5. 确认执行
     print(f"\n{'─'*41}")
     print("  执行摘要:")
-    print(f"  • 操作: {Config.TYPE_NAMES.get(data_type, '全量采集')}")
-    print(f"  • 用户: {', '.join(u.get('nickname') or u['sec_uid'] for u in users)}")
+    op_name = '单条视频采集' if data_type == 'single' else Config.TYPE_NAMES.get(data_type, '全量采集')
+    print(f"  • 操作: {op_name}")
+    if data_type == 'single':
+        print(f"  • 链接: {video_url}")
+    else:
+        print(f"  • 用户: {', '.join(u.get('nickname') or u['sec_uid'] for u in users)}")
     print(f"  • 模式: {'仅下载媒体' if download_only else '采集数据'}")
     if limit > 0:
         print(f"  • 限制: {limit}")
@@ -335,7 +423,9 @@ def interactive_menu():
     _ensure_cleanup()
 
     # 6. 执行
-    if data_type == 'all':
+    if data_type == 'single':
+        asyncio.run(run_single_video(video_url, 'all', download_only, skip_existing))
+    elif data_type == 'all':
         asyncio.run(run_all(users, limit, download_only, skip_existing))
     else:
         runner = TaskRunner(data_type)
@@ -364,6 +454,8 @@ def main():
                         help='跳过已采集的数据')
     parser.add_argument('--sec-uid', type=str,
                         help='指定用户 sec_uid')
+    parser.add_argument('--url', type=str,
+                        help='指定单条视频链接或视频 ID（支持短链/分享文案）')
     parser.add_argument('-i', '--interactive', action='store_true',
                         help='强制进入交互式菜单')
     parser.add_argument('-h', '--help', action='store_true',
@@ -374,14 +466,23 @@ def main():
     # 显示帮助
     if args.help:
         parser.print_help()
+        print("\n单条视频示例:")
+        print("  python main.py --url \"https://www.douyin.com/video/7715524721169671034\"")
+        print("  python main.py comment --url \"https://v.douyin.com/xxxx/\"")
         print("\n交互模式:")
         print("  python main.py")
         print("  python main.py -i")
         return
     
     # 无参数 或 显式交互模式 → 进入交互菜单
-    if args.interactive or (not args.type and not args.all_types):
+    if args.interactive or (not args.type and not args.all_types and not args.url):
         interactive_menu()
+        return
+
+    if args.url:
+        dt = 'all' if (args.all_types or not args.type) else args.type
+        _ensure_cleanup()
+        asyncio.run(run_single_video(args.url, dt, args.download_only, args.skip_existing))
         return
     
     users = get_users(args.sec_uid)

@@ -314,11 +314,11 @@ class StorageManager:
                     timestamps[aweme_id] = int(create_time)
         return timestamps
     
-    def get_comment_ids(self, video_limit: int = 0) -> List[Dict]:
+    def get_comment_ids(self, video_limit: int = 0, aweme_ids: List[str] = None) -> List[Dict]:
         comments = []
         video_timestamps = self.get_video_timestamps()
         
-        video_ids = self.get_video_ids(video_limit)
+        video_ids = aweme_ids if aweme_ids is not None else self.get_video_ids(video_limit)
         
         for aweme_id in video_ids:
             video_ts = video_timestamps.get(aweme_id)
@@ -335,19 +335,19 @@ class StorageManager:
                 logger.warning(f"[存储] 读取评论 CSV 失败 {filepath}: {e}")
         return comments
     
-    def get_videos_with_comments(self) -> Set[str]:
+    def get_videos_with_comments(self, aweme_ids: List[str] = None) -> Set[str]:
         videos_with_comments = set()
         video_timestamps = self.get_video_timestamps()
-        for aweme_id in self.get_video_ids():
+        for aweme_id in (aweme_ids if aweme_ids is not None else self.get_video_ids()):
             video_ts = video_timestamps.get(aweme_id)
             if self._find_csv_path(aweme_id, 'comments.csv', video_ts):
                 videos_with_comments.add(aweme_id)
         return videos_with_comments
     
-    def get_comments_with_replies(self) -> Set[str]:
+    def get_comments_with_replies(self, aweme_ids: List[str] = None) -> Set[str]:
         comment_ids = set()
         video_timestamps = self.get_video_timestamps()
-        for aweme_id in self.get_video_ids():
+        for aweme_id in (aweme_ids if aweme_ids is not None else self.get_video_ids()):
             video_ts = video_timestamps.get(aweme_id)
             filepath = self._find_csv_path(aweme_id, 'replies.csv', video_ts)
             if filepath:

@@ -398,7 +398,7 @@ class DouyinAPI:
                     result = response.json()
                     self._error_count = 0
                     return result
-                except json.JSONDecodeError as e:
+                except _json.JSONDecodeError as e:
                     logger.error(f"[API] JSON 解析失败 url={url}: {e}")
                     logger.error(f"[API] 响应内容：{content[:200]}")
                     
@@ -457,6 +457,70 @@ class DouyinAPI:
         
         return False
 
+    async def _request_websigned(self, base: str, params: Dict, referer: str) -> Dict:
+        """组装 secsdk webSign 签名 URL 并发送请求。"""
+        from core.websign import sign_url as _websign_url
+        params, headers = await self._prepare_params(
+            params,
+            {"referer": referer},
+            a_bogus_excludes_verify=True,
+        )
+        query = '&'.join([f'{k}={urllib.parse.quote(str(v))}' for k, v in params.items()])
+        signed = _websign_url(
+            f"{base}?{query}",
+            uifid=self._cookie_dict.get('UIFID') or self._cookie_dict.get('UIFID_TEMP')
+        )
+        return await self._request_signed(signed, headers)
+
+    async def resolve_aweme_id(self, url_or_id: str) -> str:
+        """从单条视频链接、分享文案或视频 ID 中解析出 aweme_id（支持短链重定向）。"""
+        from utils.helpers import extract_aweme_id_from_text, extract_first_url
+
+        aweme_id = extract_aweme_id_from_text(url_or_id)
+        if aweme_id:
+            return aweme_id
+
+        url = extract_first_url(url_or_id)
+        if not url:
+            raise ValueError(f"无法从输入中识别有效的抖音视频链接或 ID: {url_or_id}")
+
+        client = await self._get_client()
+        resp = await client.get(
+            url,
+            headers={
+                'User-Agent': self.COMMON_HEADERS['User-Agent'],
+                'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+                'Accept-Language': 'zh-CN,zh;q=0.9',
+            },
+        )
+        aweme_id = extract_aweme_id_from_text(str(resp.url))
+        if not aweme_id:
+            for r in resp.history:
+                loc = r.headers.get('location', '')
+                aweme_id = extract_aweme_id_from_text(loc)
+                if aweme_id:
+                    break
+        if not aweme_id:
+            raise ValueError(f"短链跳转后仍无法解析 aweme_id: {resp.url}")
+        return aweme_id
+
+    async def fetch_video_detail(self, aweme_id: str) -> Dict:
+        """单条视频详情（/aweme/detail/，secsdk 受保护接口）。"""
+        base = "https://www.douyin.com/aweme/v1/web/aweme/detail/"
+        params = {
+            "aweme_id": aweme_id,
+            "request_source": "600",
+            "origin_type": "video_page",
+        }
+        data = await self._request_websigned(
+            base, params, f"https://www.douyin.com/video/{aweme_id}"
+        )
+        detail = data.get("aweme_detail")
+        if not detail:
+            status_msg = data.get("status_msg") or "作品不存在或已被删除/设为私密"
+            raise ValueError(f"获取视频详情失败 (aweme_id={aweme_id}): {status_msg}")
+        return detail
+
     async def fetch_videos(self, sec_user_id: str, max_cursor: int = 0, count: int = 18) -> Dict:
         """作品列表（/aweme/post/，secsdk 受保护接口）。
 
@@ -466,7 +530,6 @@ class DouyinAPI:
         首页为 1；referer 用用户主页；a_bogus 不含 verifyFp/fp；最后整条
         query 再过 secsdk webSign，直接发签好的 URL。
         """
-        from core.websign import sign_url as _websign_url
         base = "https://www.douyin.com/aweme/v1/web/aweme/post/"
         params = {
             "sec_user_id": sec_user_id,
@@ -484,15 +547,9 @@ class DouyinAPI:
             # 都是他人账号，与上游“他人算 1”一致，不再区分本人分支。
             "from_user_page": "1",
         }
-        params, headers = await self._prepare_params(
-            params,
-            {"referer": f"https://www.douyin.com/user/{sec_user_id}"},
-            a_bogus_excludes_verify=True,
+        data = await self._request_websigned(
+            base, params, f"https://www.douyin.com/user/{sec_user_id}"
         )
-        query = '&'.join([f'{k}={urllib.parse.quote(str(v))}' for k, v in params.items()])
-        signed = _websign_url(f"{base}?{query}",
-                              uifid=self._cookie_dict.get('UIFID') or self._cookie_dict.get('UIFID_TEMP'))
-        data = await self._request_signed(signed, headers)
 
         if not data and max_cursor == 0:
             msg = "作品接口返回空数据，请检查 Cookie / 签名是否有效"

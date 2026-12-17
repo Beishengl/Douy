@@ -66,9 +66,21 @@ class Logger:
             file_level = os.getenv('LOG_LEVEL_FILE', file_level)
             
             # 2. 读取配置文件
-            from utils.field_config import FieldConfig
-            config = FieldConfig()
-            log_config = config._config.get('log', {})
+            log_config = {}
+            from utils.field_config import UserManager
+            if UserManager._instance is not None and UserManager._instance._initialized:
+                log_config = UserManager._instance._config.get('log', {})
+            else:
+                import yaml
+                config_path = 'config.yaml' if os.path.exists('config.yaml') else os.path.join(
+                    os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                    'config.yaml'
+                )
+                if os.path.exists(config_path):
+                    with open(config_path, 'r', encoding='utf-8') as f:
+                        log_config = (yaml.safe_load(f) or {}).get('log', {})
+
+
             
             # 环境变量未设置时才使用配置文件
             if 'LOG_LEVEL_CONSOLE' not in os.environ:

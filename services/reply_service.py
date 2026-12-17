@@ -97,12 +97,12 @@ class ReplyService(BaseService):
         return processed
     
     async def run(self, delay: float = None,
-                  limit: int = 0, skip_existing: bool = False, **kwargs) -> Dict:
+                  limit: int = 0, skip_existing: bool = False, aweme_ids: List[str] = None, **kwargs) -> Dict:
         page_size = 50
-        comments = self.storage.get_comment_ids(video_limit=limit)
+        comments = self.storage.get_comment_ids(video_limit=limit, aweme_ids=aweme_ids)
         
         if skip_existing:
-            existing = self.storage.get_comments_with_replies()
+            existing = self.storage.get_comments_with_replies(aweme_ids=aweme_ids)
             comments = [c for c in comments if c['cid'] not in existing]
             if comments:
                 logger.info(f"[采集] 跳过已采集的评论，剩余 {len(comments)} 条")
